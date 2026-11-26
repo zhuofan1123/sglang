@@ -1223,16 +1223,16 @@ class Scheduler(
             self._step_trace_obj = step_trace.make(self)
         return self._step_trace_obj
 
-    def _segcp(self):
-        if not hasattr(self, "_segcp_sched"):
-            from sglang.srt.managers import segcp_scheduler
+    def _mix_dcp(self):
+        if not hasattr(self, "_mix_dcp_sched"):
+            from sglang.srt.managers import mix_dcp_scheduler
 
-            self._segcp_sched = (
-                segcp_scheduler.SegcpScheduler(self)
-                if segcp_scheduler.enabled(self.server_args)
+            self._mix_dcp_sched = (
+                mix_dcp_scheduler.MixDcpScheduler(self)
+                if mix_dcp_scheduler.enabled(self.server_args)
                 else None
             )
-        return self._segcp_sched
+        return self._mix_dcp_sched
 
     def _should_defer_prefill(self) -> bool:
         if self._prefill_decode_interval_remaining == 0:
@@ -3142,8 +3142,8 @@ class Scheduler(
         self.process_pending_chunked_abort()
         if self._step_trace() is not None:
             self._step_trace().begin()
-        if self._segcp() is not None:
-            self._segcp().begin_step()
+        if self._mix_dcp() is not None:
+            self._mix_dcp().begin_step()
 
         if self.enable_fpm:
             self._fpm_batch_t0 = time.monotonic()
@@ -3237,8 +3237,8 @@ class Scheduler(
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
-        if self._segcp() is not None and not self._segcp().synced:
-            new_batch = self._segcp().complete(new_batch, can_help=False)
+        if self._mix_dcp() is not None and not self._mix_dcp().synced:
+            new_batch = self._mix_dcp().complete(new_batch, can_help=False)
 
         need_mlp_sync = self.require_mlp_sync
         if (
@@ -3302,8 +3302,8 @@ class Scheduler(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
         )
-        if self._segcp() is not None:
-            ret = self._segcp().complete(ret)
+        if self._mix_dcp() is not None:
+            ret = self._mix_dcp().complete(ret)
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
@@ -3334,7 +3334,7 @@ class Scheduler(
             # Reset batch_is_full to try preemption with a prefill adder.
             running_batch.batch_is_full = False
 
-        segcp = self._segcp()
+        mix_dcp = self._mix_dcp()
 
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
@@ -3382,8 +3382,8 @@ class Scheduler(
             dynamic_size = self.predict_next_chunk_size(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
-        if segcp is not None:
-            chunked_prefill_size = segcp.admit_budget(chunked_prefill_size)
+        if mix_dcp is not None:
+            chunked_prefill_size = mix_dcp.admit_budget(chunked_prefill_size)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -3417,8 +3417,8 @@ class Scheduler(
         ):
             self.chunked_req.init_next_round_input()
             with (
-                segcp.share(adder, self.chunked_req)
-                if segcp is not None
+                mix_dcp.share(adder, self.chunked_req)
+                if mix_dcp is not None
                 else nullcontext()
             ):
                 self.chunked_req = adder.add_chunked_req(self.chunked_req)
@@ -3500,9 +3500,9 @@ class Scheduler(
                     req.swa_host_hit_length = (
                         self.tree_cache.staged_prefetch_swa_tokens(req.rid)
                     )
-            if segcp is not None and segcp.defer(adder, req):
+            if mix_dcp is not None and mix_dcp.defer(adder, req):
                 continue
-            with segcp.share(adder, req) if segcp is not None else nullcontext():
+            with mix_dcp.share(adder, req) if mix_dcp is not None else nullcontext():
                 res = adder.add_one_req(
                     req,
                     has_chunked_req=(self.chunked_req is not None),
@@ -3553,8 +3553,8 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
 
-        if segcp is not None:
-            segcp.apply(
+        if mix_dcp is not None:
+            mix_dcp.apply(
                 adder,
                 adder.can_run_list,
                 [
@@ -3566,7 +3566,7 @@ class Scheduler(
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
-        if len(can_run_list) == 0 and not (segcp is not None and segcp.helpers):
+        if len(can_run_list) == 0 and not (mix_dcp is not None and mix_dcp.helpers):
             return None, running_batch
 
         can_run_set = set(can_run_list)
@@ -3585,8 +3585,8 @@ class Scheduler(
 
         set_time_batch(can_run_list, "set_forward_entry_time")
         own_run_count = len(can_run_list)
-        if segcp is not None and segcp.helpers:
-            can_run_list = can_run_list + segcp.helpers
+        if mix_dcp is not None and mix_dcp.helpers:
+            can_run_list = can_run_list + mix_dcp.helpers
 
         # Create a new batch
         new_batch = ScheduleBatch.init_new(
@@ -3611,8 +3611,8 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
-        if segcp is not None:
-            segcp.attach(new_batch)
+        if mix_dcp is not None:
+            mix_dcp.attach(new_batch)
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
@@ -3853,9 +3853,9 @@ class Scheduler(
 
         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            segcp = self._segcp()
+            mix_dcp = self._mix_dcp()
             for req in batch.reqs:
-                if segcp is None or not segcp.skip_early_send(req):
+                if mix_dcp is None or not mix_dcp.skip_early_send(req):
                     self.maybe_send_cached_prefix_chunk(req)
 
         # Run forward
@@ -4160,14 +4160,14 @@ class Scheduler(
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         if self._step_trace() is not None:
-            segcp = self._segcp()
+            mix_dcp = self._mix_dcp()
             self._step_trace().record(
                 batch,
-                segcp.trace_role if segcp is not None else None,
-                segcp.trace_plan() if segcp is not None else None,
+                mix_dcp.trace_role if mix_dcp is not None else None,
+                mix_dcp.trace_plan() if mix_dcp is not None else None,
             )
-        if self._segcp() is not None:
-            self._segcp().finish(batch, result)
+        if self._mix_dcp() is not None:
+            self._mix_dcp().finish(batch, result)
         flush_trace_batch(batch.reqs)
         self.publish_load_snapshot(force=batch.forward_mode.is_extend())
 

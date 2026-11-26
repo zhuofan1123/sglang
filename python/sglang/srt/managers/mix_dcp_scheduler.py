@@ -1,6 +1,7 @@
-"""Per-step planning of segment context parallelism (layers/attention/dsv4/segment_cp.py) across DP-attention ranks.
+"""Per-step planning of mix-dcp, the mixed DP/CP prefill: DP-attention ranks whose long requests are split into
+segments that several ranks compute (segment context parallelism, layers/attention/dsv4/mix_dcp_exchange.py).
 
-A step computes at most world x chunk tokens, shared out before admission (CPU all-gather) by SGLANG_SEGCP_ADMIT:
+A step computes at most world x chunk tokens, shared out before admission (CPU all-gather) by SGLANG_MIX_DCP_ADMIT:
 
 * fcfs (default): the ranks gather their demand, the tokens each would compute in arrival order, its chunked request
   first, at most world x chunk, and unsplittable requests at most ``hard``. If they want more than the step holds, it
@@ -23,10 +24,10 @@ A split request keeps its rank (the owner): the owner computes the last segment 
 and the ring / SWA state, so PD transfer and its radix cache are unchanged. The other ranks (helpers) run their segment
 as a transient request; a helper keeps its full pages while the request is still being prefilled, so the next step
 sends it only the pages it lacks. Token ids of the helper segments go from the owner after planning (CPU all-to-all),
-and the prefix pages start on the side stream right away, while the batch is built (segment_cp.send_prefix).
+and the prefix pages start on the side stream right away, while the batch is built (mix_dcp_exchange.send_prefix).
 
-Enabled with SGLANG_SEGCP=1 under DP attention (attention TP 1) with the overlap scheduler off. SGLANG_SEGCP_HARD_TOKENS
-bounds the tokens a rank computes in a step (default 2 x chunk)."""
+Enabled with SGLANG_MIX_DCP=1 under DP attention (attention TP 1) with the overlap scheduler off.
+SGLANG_MIX_DCP_HARD_TOKENS bounds the tokens a rank computes in a step (default 2 x chunk)."""
 from __future__ import annotations
 
 import dataclasses
@@ -41,8 +42,8 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 import torch
 import torch.distributed as dist
 
-from sglang.srt.layers.attention.dsv4 import segment_cp
-from sglang.srt.layers.attention.dsv4.segment_cp import SegGroup, SegPlan
+from sglang.srt.layers.attention.dsv4 import mix_dcp_exchange
+from sglang.srt.layers.attention.dsv4.mix_dcp_exchange import SegGroup, SegPlan
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
@@ -51,9 +52,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 LAYERWISE_RESTORE = os.environ.get("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "0") not in ("", "0")
-SIDE = os.environ.get("SGLANG_SEGCP_SIDE", "1") != "0"  # prefix pages on a side stream; 0 sends them in the layers
-ADMIT = os.environ.get("SGLANG_SEGCP_ADMIT", "fcfs")
-assert ADMIT in ("fcfs", "edf"), f"SGLANG_SEGCP_ADMIT must be fcfs or edf, not {ADMIT}"
+SIDE = os.environ.get("SGLANG_MIX_DCP_SIDE", "1") != "0"  # prefix pages on a side stream; 0 sends them in the layers
+ADMIT = os.environ.get("SGLANG_MIX_DCP_ADMIT", "fcfs")
+assert ADMIT in ("fcfs", "edf"), f"SGLANG_MIX_DCP_ADMIT must be fcfs or edf, not {ADMIT}"
 SLACK = 2.0
 RETAIN_TOKENS = 262144  # most full pages a rank keeps for helper segments of requests still being prefilled
 LOG_EVERY = 500
@@ -65,7 +66,7 @@ F_SPLIT, F_CHUNKED = 1, 2
 
 
 def enabled(server_args) -> bool:
-    if os.environ.get("SGLANG_SEGCP") != "1":
+    if os.environ.get("SGLANG_MIX_DCP") != "1":
         return False
     problems = []
     if not server_args.enable_dp_attention or server_args.tp_size != server_args.dp_size:
@@ -79,7 +80,7 @@ def enabled(server_args) -> bool:
     if server_args.speculative_algorithm is not None:
         problems.append("no speculative decoding")
     if problems:
-        logger.warning("SGLANG_SEGCP=1 ignored: " + "; ".join(problems))
+        logger.warning("SGLANG_MIX_DCP=1 ignored: " + "; ".join(problems))
         return False
     return True
 
@@ -281,14 +282,14 @@ class Planner:
                 it.e = e
 
 
-class SegcpScheduler:
+class MixDcpScheduler:
     def __init__(self, scheduler: "Scheduler"):
         self.s = scheduler
         self.rank = scheduler.ps.tp_rank
         self.world = scheduler.ps.tp_size
         self.page = scheduler.page_size
         self.chunk = scheduler.chunked_prefill_size
-        self.hard = int(os.environ.get("SGLANG_SEGCP_HARD_TOKENS", 2 * self.chunk))
+        self.hard = int(os.environ.get("SGLANG_MIX_DCP_HARD_TOKENS", 2 * self.chunk))
         self.step_budget = self.chunk
         assert self.page == 256, "segment boundaries assume 256-token pages"
         self.groups: List[Tuple[Item, SegGroup]] = []
@@ -309,9 +310,9 @@ class SegcpScheduler:
         if SIDE:
             from sglang.srt.distributed import get_tp_group
 
-            segment_cp.init_side_group(get_tp_group().ranks)
-            self.side = segment_cp.side_available()
-        segment_cp.warm_up(self.world)
+            mix_dcp_exchange.init_side_group(get_tp_group().ranks)
+            self.side = mix_dcp_exchange.side_available()
+        mix_dcp_exchange.warm_up(self.world)
 
     def floor(self, x) -> int:
         return int(x) // self.page * self.page
@@ -322,7 +323,7 @@ class SegcpScheduler:
         self.synced = False
         self.groups, self.helpers, self.owned = [], [], {}
         self.owner_swa_free = []
-        segment_cp.set_current(None)
+        mix_dcp_exchange.set_current(None)
         now = time.monotonic()
         if self.step_tokens:
             self.rate = 0.9 * self.rate + 0.1 * self.step_tokens / max(1e-3, now - self.t_step)
@@ -338,7 +339,7 @@ class SegcpScheduler:
             # a request cut to its quota ends the admission loop, so it goes after the whole ones
             def order(r):
                 h = _rid_hash(r.rid)
-                return 2 if h not in self.quota else int(h in self.partial), getattr(r, "segcp_dl", float("inf"))
+                return 2 if h not in self.quota else int(h in self.partial), getattr(r, "mix_dcp_dl", float("inf"))
 
             self.s.waiting_queue.sort(key=order)
         return max(self.page, self.step_budget)
@@ -378,16 +379,16 @@ class SegcpScheduler:
         c = s.chunked_req
         if c is not None and c.extend_range.end < len(c.full_untruncated_fill_ids):
             split = F_SPLIT if self._splittable(c, c.extend_range.end) else 0
-            mine.append((getattr(c, "segcp_dl", now), len(c.full_untruncated_fill_ids) - c.extend_range.end,
+            mine.append((getattr(c, "mix_dcp_dl", now), len(c.full_untruncated_fill_ids) - c.extend_range.end,
                          F_CHUNKED | split, c))
         for req in s.waiting_queue:
             if req is c or s.tree_cache.has_uncommitted_restore(req):
                 continue
             new = self._new_tokens(req)
-            if getattr(req, "segcp_dl", None) is None:
-                req.segcp_dl = now + SLACK * new / self.rate
+            if getattr(req, "mix_dcp_dl", None) is None:
+                req.mix_dcp_dl = now + SLACK * new / self.rate
             split = new >= 2 * self.page and self._splittable(req, len(req.prefix_indices) + req.host_hit_length)
-            mine.append((req.segcp_dl, new, F_SPLIT if split else 0, req))
+            mine.append((req.mix_dcp_dl, new, F_SPLIT if split else 0, req))
         mine = sorted(mine, key=lambda x: (-(x[2] & F_CHUNKED), x[0]))[:N_CAND]
         flat = [v for dl, need, f, req in mine for v in (int(dl * 1e6), _rid_hash(req.rid), need, f)]
         t = torch.tensor([len(mine)] + flat + [0] * (4 * (N_CAND - len(mine))), dtype=torch.int64)
@@ -405,15 +406,15 @@ class SegcpScheduler:
             self.budget_steps += 1
             if self.rank == 0 and (self.budget_steps <= 5 or self.budget_steps % LOG_EVERY == 0):
                 tok = [sum(quota.get(h, 0) for _, r2, h, _, _ in cands if r2 == r) for r in range(self.world)]
-                logger.info(f"segcp edf {self.budget_steps}: {len(cands)} candidates, {len(quota)} admitted, "
+                logger.info(f"mix_dcp edf {self.budget_steps}: {len(cands)} candidates, {len(quota)} admitted, "
                             f"tokens {tok}, rate {self.rate:.0f}/s")
 
     def _new_tokens(self, req: "Req") -> int:
         """Tokens a waiting request needs, from its cached prefix at first sight (the match admission repeats)."""
-        new = getattr(req, "segcp_new", None)
+        new = getattr(req, "mix_dcp_new", None)
         if new is None:
             req.init_next_round_input(self.s.tree_cache)
-            new = req.segcp_new = max(1, len(req.full_untruncated_fill_ids) - len(req.prefix_indices)
+            new = req.mix_dcp_new = max(1, len(req.full_untruncated_fill_ids) - len(req.prefix_indices)
                                       - req.host_hit_length)
         return new
 
@@ -447,7 +448,7 @@ class SegcpScheduler:
         if any(want):
             self.budget_steps += 1
             if self.rank == 0 and (self.budget_steps <= 5 or self.budget_steps % LOG_EVERY == 0):
-                logger.info(f"segcp budget {self.budget_steps}: want {want} get {share}")
+                logger.info(f"mix_dcp budget {self.budget_steps}: want {want} get {share}")
 
     def _splittable(self, req: "Req", start: Optional[int] = None) -> bool:
         n = len(req.full_untruncated_fill_ids)
@@ -545,7 +546,7 @@ class SegcpScheduler:
             return
         self.steps += 1
         if self.steps <= 20 or self.steps % 100 == 0:
-            logger.info(f"segcp step {self.steps}: " + "; ".join(
+            logger.info(f"mix_dcp step {self.steps}: " + "; ".join(
                 f"{it.rid % 10**6} r{it.owner} [{it.p},{it.e}) helpers {it.helpers}" for it in plan))
         for it in plan:
             ranks = list(it.helpers) + [it.owner]
@@ -565,9 +566,9 @@ class SegcpScheduler:
                 self.helpers.append(self._make_helper(it, g, ids))
                 g.local, rows[id(g)] = g.ranks.index(self.rank), self.helpers[-1].prefix_indices
         plan = SegPlan(groups=[g for _, g in self.groups], rank=self.rank, world=self.world, side=self.side)
-        segment_cp.set_current(plan)
+        mix_dcp_exchange.set_current(plan)
         if self.side:
-            segment_cp.send_prefix(plan, self.s.token_to_kv_pool_allocator.get_kvcache(), rows)
+            mix_dcp_exchange.send_prefix(plan, self.s.token_to_kv_pool_allocator.get_kvcache(), rows)
 
     def _apply_owner(self, adder, it: Item, g: SegGroup) -> None:
         req = self.reported[it.rid]
@@ -643,11 +644,11 @@ class SegcpScheduler:
                 prefix = kept
             req.inflight_middle_chunks = 1
         else:
-            req = Req(rid=f"segcp-{it.rid}", origin_input_text="", origin_input_ids=fill,
+            req = Req(rid=f"mix_dcp-{it.rid}", origin_input_text="", origin_input_ids=fill,
                       sampling_params=SamplingParams(temperature=0, max_new_tokens=1))
             req.logprob_start_len = -1
-            req.segcp_helper = True
-            req.segcp_rid = it.rid
+            req.mix_dcp_helper = True
+            req.mix_dcp_rid = it.rid
             prefix = self._alloc(0, s, None)
         req.origin_input_ids = fill
         req.full_untruncated_fill_ids = fill
@@ -669,7 +670,7 @@ class SegcpScheduler:
             last_loc=last_loc.to(torch.int64) if last_loc is not None else t(-1, dev),
             extend_num_tokens=end - start, swa_tail_len=self.page)
         if loc is None:
-            raise RuntimeError(f"segcp: out of KV pages for [{start}, {end})")
+            raise RuntimeError(f"mix_dcp: out of KV pages for [{start}, {end})")
         return loc
 
     def _trim_retained(self) -> None:
@@ -690,7 +691,7 @@ class SegcpScheduler:
     def skip_early_send(self, req: "Req") -> bool:
         """Helpers send nothing; a split owner's prefix includes pages the helpers fill during this forward, so its
         cached-prefix early send waits for the regular send after the step."""
-        return getattr(req, "segcp_helper", False) or any(r is req for r in self.owned.values())
+        return getattr(req, "mix_dcp_helper", False) or any(r is req for r in self.owned.values())
 
     def attach(self, batch: Optional["ScheduleBatch"]) -> None:
         """Give the built batch this rank's view of the plan."""
@@ -711,16 +712,16 @@ class SegcpScheduler:
             elif self.rank in it.helpers:
                 g.local = g.ranks.index(self.rank)
                 g.batch_idx = next(i for i, r in enumerate(batch.reqs)
-                                   if getattr(r, "segcp_helper", False) and r.segcp_rid == it.rid)
-        batch.segcp = SegPlan(groups=[g for _, g in self.groups], rank=self.rank, world=self.world, side=self.side)
-        segment_cp.set_current(batch.segcp)
+                                   if getattr(r, "mix_dcp_helper", False) and r.mix_dcp_rid == it.rid)
+        batch.mix_dcp = SegPlan(groups=[g for _, g in self.groups], rank=self.rank, world=self.world, side=self.side)
+        mix_dcp_exchange.set_current(batch.mix_dcp)
 
     def complete(self, batch: Optional["ScheduleBatch"], can_help: bool = True) -> Optional["ScheduleBatch"]:
         """End of batch building on every rank: sync if the prefill path returned before it, and run the helper
         segments this rank was given as a batch of their own."""
         if self.synced:
             return batch
-        assert batch is None, "prefill batch built without a segcp sync"
+        assert batch is None, "prefill batch built without a mix_dcp sync"
         self.apply(None, [], [], can_help)
         if not self.helpers:
             return batch
@@ -740,8 +741,8 @@ class SegcpScheduler:
 
     def trace_role(self, req: "Req"):
         """(role, id) of a request for the step trace: helper segments carry the split request's id."""
-        if getattr(req, "segcp_helper", False):
-            return "helper", req.segcp_rid
+        if getattr(req, "mix_dcp_helper", False):
+            return "helper", req.mix_dcp_rid
         if any(r is req for r in self.owned.values()):
             return "owner", None
         return "dp", None
@@ -752,7 +753,7 @@ class SegcpScheduler:
     def finish(self, batch: "ScheduleBatch", result=None) -> None:
         """After the forward: drop the helper requests from the batch and the per-request results, and keep their
         full pages (and the last SWA page) for the next step of the same request."""
-        segment_cp.set_current(None)
+        mix_dcp_exchange.set_current(None)
         for req, lo, hi in self.owner_swa_free:
             row = self.s.req_to_token_pool.req_to_token[req.req_pool_idx]
             self.s.token_to_kv_pool_allocator.free_swa(row[lo:hi].to(torch.int64))
@@ -766,7 +767,7 @@ class SegcpScheduler:
             s, e = req.extend_range.start, req.extend_range.end
             row = self.s.req_to_token_pool.req_to_token[req.req_pool_idx]
             self.s.token_to_kv_pool_allocator.free_swa(row[max(0, s - self.page):e - self.page].to(torch.int64))
-            self.retained[req.segcp_rid] = (req, e)
+            self.retained[req.mix_dcp_rid] = (req, e)
         self.helpers = []
         n = len(batch.reqs)
         keep = [i for i in range(n) if i not in set(drop)]

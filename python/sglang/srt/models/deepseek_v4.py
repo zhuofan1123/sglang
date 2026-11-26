@@ -45,7 +45,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
-from sglang.srt.layers.attention.dsv4 import segment_cp
+from sglang.srt.layers.attention.dsv4 import mix_dcp_exchange
 from sglang.srt.layers.attention.dsa.utils import (
     can_dsa_cp_split,
     dsa_use_prefill_cp,
@@ -1547,8 +1547,8 @@ class MQALayer(MqaAttentionBase):
         if _is_hip and kv_handle is not None:
             kv = cp_all_gather_rerange_finish(kv_handle)
 
-        if self.compressor is None and segment_cp.get_plan(forward_batch) is not None:
-            segment_cp.swa_exchange(
+        if self.compressor is None and mix_dcp_exchange.get_plan(forward_batch) is not None:
+            mix_dcp_exchange.swa_exchange(
                 attn_backend,
                 forward_batch,
                 attn_backend.token_to_kv_pool.get_swa_raw_buffer(self.layer_id),
@@ -1563,9 +1563,9 @@ class MQALayer(MqaAttentionBase):
         forward_batch: ForwardBatch,
         x_quant=None,
     ) -> torch.Tensor:
-        segment_cp.begin_layer(forward_batch, self.layer_id)
+        mix_dcp_exchange.begin_layer(forward_batch, self.layer_id)
         out = self._forward(x, positions, forward_batch, x_quant=x_quant)
-        segment_cp.end_layer(forward_batch, self.compress_ratio, x.device)
+        mix_dcp_exchange.end_layer(forward_batch, self.compress_ratio, x.device)
         return out
 
     def _forward(
@@ -3198,7 +3198,7 @@ class DeepseekV4Model(nn.Module):
                 input_ids = cp_round_robin_input_ids(input_ids)
             input_ids_global = input_ids
 
-        segment_cp.start_prefix(forward_batch, get_attn_backend())
+        mix_dcp_exchange.start_prefix(forward_batch, get_attn_backend())
         # Reset Compressor's per-step freqs_cis cache from any previous step.
         for _attr in ("freqs_cis_c4", "freqs_cis_c128"):
             if hasattr(forward_batch, _attr):

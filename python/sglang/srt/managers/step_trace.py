@@ -1,5 +1,5 @@
 """Per-step trace of a scheduler (SGLANG_STEP_TRACE_DIR): one JSON line per step with the loop start, forward start and
-end times, every request in the batch with its role and token range, and the segcp plan when there is one.
+end times, every request in the batch with its role and token range, and the mix_dcp plan when there is one.
 Read by dpcp-sim/exp1p1d/viz_steps.py."""
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ class StepTrace:
         self.t1 = time.time()
 
     def record(self, batch: "ScheduleBatch", role: Optional[Callable] = None, plan: Optional[List[Dict]] = None) -> None:
-        from sglang.srt.managers.segcp_scheduler import _rid_hash
+        from sglang.srt.managers.mix_dcp_scheduler import _rid_hash
 
         reqs = []
         for r in batch.reqs:

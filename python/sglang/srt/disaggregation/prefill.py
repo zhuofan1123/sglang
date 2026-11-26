@@ -610,8 +610,8 @@ class SchedulerDisaggregationPrefillMixin:
         self.process_pending_chunked_abort()
         if self._step_trace() is not None:
             self._step_trace().begin()
-        if self._segcp() is not None:
-            self._segcp().begin_step()
+        if self._mix_dcp() is not None:
+            self._mix_dcp().begin_step()
 
         # HACK (byronhsu): reset the batch_is_full flag because we never enter update_running_batch which resets it
         # Otherwise, it hangs under high concurrency
@@ -622,8 +622,8 @@ class SchedulerDisaggregationPrefillMixin:
         self.process_prefill_chunk(last_batch=last_batch, running_batch=running_batch)
 
         if self.maybe_delay_freetoken_prefill():
-            if self._segcp() is not None:
-                self._segcp().complete(None, can_help=False)
+            if self._mix_dcp() is not None:
+                self._mix_dcp().complete(None, can_help=False)
             return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
 
         prefill_plan = self.get_new_batch_prefill(running_batch)

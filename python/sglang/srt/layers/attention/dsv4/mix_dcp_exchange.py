@@ -1,4 +1,4 @@
-"""Segment context parallelism for DeepSeek-V4 prefill under DP attention.
+"""Segment exchanges of mix-dcp (the mixed DP/CP prefill) for DeepSeek-V4 under DP attention.
 
 A request is cut into contiguous segments [s_k, s_{k+1}) that run on different DP ranks in the same forward.
 On rank k the segment is an ordinary extend with prefix [0, s_k): the prefix is allocated locally (full KV pages, and
@@ -28,7 +28,7 @@ import torch
 import torch.distributed as dist
 
 C4_RING_ROWS = 4
-_DEBUG = os.environ.get("SGLANG_SEGCP_DEBUG") == "1"
+_DEBUG = os.environ.get("SGLANG_MIX_DCP_DEBUG") == "1"
 
 
 @dataclasses.dataclass
@@ -81,7 +81,7 @@ def set_current(plan: Optional[SegPlan]) -> None:
 
 
 def get_plan(forward_batch) -> Optional[SegPlan]:
-    plan = getattr(forward_batch, "segcp", None)
+    plan = getattr(forward_batch, "mix_dcp", None)
     return plan if plan is not None else _current
 
 
@@ -125,7 +125,7 @@ def _a2a(plan: SegPlan, send: Dict[int, List[torch.Tensor]], recv_bytes: Dict[in
     dist.all_to_all_single(out, torch.cat(parts) if sum(in_splits) else empty, out_splits, in_splits,
                            group=group if group is not None else _group())
     if _DEBUG:
-        print(f"segcp a2a rank {plan.rank} send {in_splits} recv {out_splits}", flush=True)
+        print(f"mix_dcp a2a rank {plan.rank} send {in_splits} recv {out_splits}", flush=True)
     res, off = {}, 0
     for r, n in enumerate(out_splits):
         if n:
@@ -162,8 +162,8 @@ def _row(backend, forward_batch, g: SegGroup) -> torch.Tensor:
     row = g.cache.get("row")
     if row is None:
         if g.batch_idx >= forward_batch.batch_size:
-            raise RuntimeError(f"segcp: plan index {g.batch_idx} outside the forward batch {forward_batch.batch_size} "
-                               f"{forward_batch.forward_mode} plan {g}")
+            raise RuntimeError(f"mix_dcp: plan index {g.batch_idx} outside the forward batch "
+                               f"{forward_batch.batch_size} {forward_batch.forward_mode} plan {g}")
         row = g.cache["row"] = backend.req_to_token[forward_batch.req_pool_indices[g.batch_idx]]
     return row
 
@@ -363,7 +363,7 @@ def start_prefix(forward_batch, backend) -> None:
         return
     if _early is not None:
         (pool, plan.side_events), _early = _early, None
-        assert pool is backend.token_to_kv_pool, "segcp: prefix sent from another KV pool"
+        assert pool is backend.token_to_kv_pool, "mix_dcp: prefix sent from another KV pool"
         return
     plan.side_events = _send_prefix(plan, backend.token_to_kv_pool, lambda g: _row(backend, forward_batch, g))
 
