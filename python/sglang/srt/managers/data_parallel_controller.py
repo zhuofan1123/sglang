@@ -171,6 +171,9 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
+        from sglang.srt.disaggregation import early_dp_register
+
+        self.early_dp_register = early_dp_register.make(server_args)
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
@@ -755,6 +758,8 @@ class DataParallelController:
             ):
                 raise ValueError(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
+            if self.early_dp_register is not None:
+                self.early_dp_register.put(req, rank)
             sock_send(self.workers[rank], req)
             return True
         return False
@@ -772,6 +777,8 @@ class DataParallelController:
             self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
             if self.status[slot]:
                 logger.debug(f"Choose worker {slot}")
+                if self.early_dp_register is not None:
+                    self.early_dp_register.put(req, slot)
                 sock_send(self.workers[slot], req)
                 return
             attempts += 1

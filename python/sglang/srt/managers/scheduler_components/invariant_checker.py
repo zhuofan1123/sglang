@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import time
+
 import logging
 from collections import deque
 from dataclasses import dataclass, field
@@ -57,6 +60,7 @@ class SchedulerInvariantChecker:
     get_running_batch: Callable
     count_req_pool_leak_warnings: int = 0
     count_memory_leak_warnings: int = 0
+    last_tree_check: float = float("-inf")
     recent_busy_msgs: Deque[str] = field(
         default_factory=lambda: deque(maxlen=BUSY_MEM_CHECK_LOG_RING_SIZE)
     )
@@ -459,6 +463,11 @@ class SchedulerInvariantChecker:
         return has_leak, messages
 
     def _check_tree_cache(self):
+        interval = float(os.environ.get("SGLANG_IDLE_TREE_CHECK_INTERVAL", "0"))
+        now = time.monotonic()
+        if interval > 0 and now - self.last_tree_check < interval:
+            return
+        self.last_tree_check = now
         if (
             self.tree_cache.is_tree_cache()
             and (self.is_hybrid_swa and self.tree_cache.supports_swa())

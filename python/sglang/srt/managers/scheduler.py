@@ -1216,6 +1216,24 @@ class Scheduler(
                 )
                 self.enable_dynamic_chunking = False
 
+    def _step_trace(self):
+        if not hasattr(self, "_step_trace_obj"):
+            from sglang.srt.managers import step_trace
+
+            self._step_trace_obj = step_trace.make(self)
+        return self._step_trace_obj
+
+    def _segcp(self):
+        if not hasattr(self, "_segcp_sched"):
+            from sglang.srt.managers import segcp_scheduler
+
+            self._segcp_sched = (
+                segcp_scheduler.SegcpScheduler(self)
+                if segcp_scheduler.enabled(self.server_args)
+                else None
+            )
+        return self._segcp_sched
+
     def _should_defer_prefill(self) -> bool:
         if self._prefill_decode_interval_remaining == 0:
             return False
@@ -3122,6 +3140,10 @@ class Scheduler(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
         self.process_pending_chunked_abort()
+        if self._step_trace() is not None:
+            self._step_trace().begin()
+        if self._segcp() is not None:
+            self._segcp().begin_step()
 
         if self.enable_fpm:
             self._fpm_batch_t0 = time.monotonic()
@@ -3215,6 +3237,8 @@ class Scheduler(
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
+        if self._segcp() is not None and not self._segcp().synced:
+            new_batch = self._segcp().complete(new_batch, can_help=False)
 
         need_mlp_sync = self.require_mlp_sync
         if (
@@ -3278,6 +3302,8 @@ class Scheduler(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
         )
+        if self._segcp() is not None:
+            ret = self._segcp().complete(ret)
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
@@ -3307,6 +3333,8 @@ class Scheduler(
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.
             running_batch.batch_is_full = False
+
+        segcp = self._segcp()
 
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
@@ -3354,6 +3382,8 @@ class Scheduler(
             dynamic_size = self.predict_next_chunk_size(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
+        if segcp is not None:
+            chunked_prefill_size = segcp.admit_budget(chunked_prefill_size)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -3386,7 +3416,12 @@ class Scheduler(
             self.chunked_req
         ):
             self.chunked_req.init_next_round_input()
-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+            with (
+                segcp.share(adder, self.chunked_req)
+                if segcp is not None
+                else nullcontext()
+            ):
+                self.chunked_req = adder.add_chunked_req(self.chunked_req)
 
         if self.enable_lora:
             running_loras = {
@@ -3465,11 +3500,14 @@ class Scheduler(
                     req.swa_host_hit_length = (
                         self.tree_cache.staged_prefetch_swa_tokens(req.rid)
                     )
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=(self.chunked_req is not None),
-                truncation_align_size=self.truncation_align_size,
-            )
+            if segcp is not None and segcp.defer(adder, req):
+                continue
+            with segcp.share(adder, req) if segcp is not None else nullcontext():
+                res = adder.add_one_req(
+                    req,
+                    has_chunked_req=(self.chunked_req is not None),
+                    truncation_align_size=self.truncation_align_size,
+                )
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -3515,9 +3553,20 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
 
+        if segcp is not None:
+            segcp.apply(
+                adder,
+                adder.can_run_list,
+                [
+                    r
+                    for r in (self.chunked_req, adder.new_chunked_req)
+                    if r is not None and any(r is x for x in adder.can_run_list)
+                ],
+            )
+
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
-        if len(can_run_list) == 0:
+        if len(can_run_list) == 0 and not (segcp is not None and segcp.helpers):
             return None, running_batch
 
         can_run_set = set(can_run_list)
@@ -3535,6 +3584,9 @@ class Scheduler(
             self.chunked_req.inflight_middle_chunks += 1
 
         set_time_batch(can_run_list, "set_forward_entry_time")
+        own_run_count = len(can_run_list)
+        if segcp is not None and segcp.helpers:
+            can_run_list = can_run_list + segcp.helpers
 
         # Create a new batch
         new_batch = ScheduleBatch.init_new(
@@ -3549,7 +3601,7 @@ class Scheduler(
         )
 
         new_batch.contains_last_prefill_chunk = (
-            self.chunked_req is None or len(can_run_list) != 1
+            self.chunked_req is None or own_run_count != 1
         )
 
         if self.enable_hierarchical_cache:
@@ -3559,6 +3611,8 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
+        if segcp is not None:
+            segcp.attach(new_batch)
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
@@ -3776,6 +3830,8 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
+        if self._step_trace() is not None:
+            self._step_trace().built()
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
         batch.launch_ts = time.monotonic()
@@ -3797,8 +3853,10 @@ class Scheduler(
 
         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            segcp = self._segcp()
             for req in batch.reqs:
-                self.maybe_send_cached_prefix_chunk(req)
+                if segcp is None or not segcp.skip_early_send(req):
+                    self.maybe_send_cached_prefix_chunk(req)
 
         # Run forward
         if self.is_generation:
@@ -4101,6 +4159,15 @@ class Scheduler(
     ):
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
+        if self._step_trace() is not None:
+            segcp = self._segcp()
+            self._step_trace().record(
+                batch,
+                segcp.trace_role if segcp is not None else None,
+                segcp.trace_plan() if segcp is not None else None,
+            )
+        if self._segcp() is not None:
+            self._segcp().finish(batch, result)
         flush_trace_batch(batch.reqs)
         self.publish_load_snapshot(force=batch.forward_mode.is_extend())
 

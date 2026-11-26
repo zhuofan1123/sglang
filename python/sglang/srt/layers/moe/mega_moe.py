@@ -355,11 +355,6 @@ def should_use_mega_moe(moe: "DeepseekV2MoE", hidden_states: torch.Tensor) -> bo
     if config is None or not _deep_gemm_supports_mega_moe_config(config):
         return False
     if config.uses_sm120_routed_api:
-        if hidden_states.shape[0] > 8192:
-            raise ValueError(
-                "SM120 MegaMoE supports at most 8192 tokens per rank, got "
-                f"{hidden_states.shape[0]}"
-            )
         return True
     is_capture_mode = get_is_capture_mode()
     max_tokens_per_rank = _get_effective_num_tokens(config, hidden_states.shape[0])
@@ -453,13 +448,29 @@ def _run_mega_routed(
         topk_weights = None
 
     if config.uses_sm120_routed_api:
-        return _run_sm120_routed(
-            moe,
-            hidden_states,
-            topk_ids,
-            topk_weights,
-            effective_num_tokens,
-        )
+        chunks = -(-effective_num_tokens // 8192)
+        if chunks <= 1:
+            return _run_sm120_routed(
+                moe,
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                effective_num_tokens,
+            )
+        size = -(-effective_num_tokens // chunks)
+        outputs = []
+        for c in range(chunks):
+            start, end = min(c * size, num_tokens), min((c + 1) * size, num_tokens)
+            outputs.append(
+                _run_sm120_routed(
+                    moe,
+                    hidden_states[start:end],
+                    topk_ids[start:end] if topk_ids is not None else None,
+                    topk_weights[start:end] if topk_weights is not None else None,
+                    min(size, effective_num_tokens - c * size),
+                )
+            )
+        return torch.cat(outputs)
 
     moe_ep_group = get_moe_ep_group()
     ep_group = moe_ep_group.device_group

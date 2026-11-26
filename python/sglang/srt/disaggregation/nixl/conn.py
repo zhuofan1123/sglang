@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import os
 import struct
 import threading
 import time
@@ -63,6 +64,9 @@ try:
     )
 except ImportError:
     _NIXL_TRANSPORT_ERRORS = (RuntimeError,)
+
+_NIXL_TIMING = os.environ.get("SGLANG_DISAGG_NIXL_TIMING") == "1"
+_NIXL_POLL_SLEEP = float(os.environ.get("SGLANG_DISAGG_NIXL_POLL_SLEEP", "0"))
 
 logger = logging.getLogger(__name__)
 
@@ -1088,6 +1092,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         while True:
             kv_chunk: TransferKVChunk = queue.get()
+            t_deq = time.perf_counter()
             room = kv_chunk.room
             handles: List[Any] = []
             try:
@@ -1307,6 +1312,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     # Chunk has been re-enqueued; do not advance status.
                     continue
 
+                t_posted = time.perf_counter()
                 while handles:
                     all_done = True
                     for handle in handles:
@@ -1319,7 +1325,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             all_done = False
                     if all_done:
                         break
-                    time.sleep(0)
+                    time.sleep(_NIXL_POLL_SLEEP)
+                if _NIXL_TIMING:
+                    logger.info(
+                        f"nixl chunk room={room} pages={len(kv_chunk.prefill_kv_indices)} "
+                        f"last={int(kv_chunk.is_last_chunk)} "
+                        f"queued={(t_deq - kv_chunk.enqueue_time) * 1e3:.1f}ms "
+                        f"post={(t_posted - t_deq) * 1e3:.1f}ms "
+                        f"wait={(time.perf_counter() - t_posted) * 1e3:.1f}ms "
+                        f"qlen={len(queue._buf)}"
+                    )
 
                 self._staging_outstanding[room] -= 1
                 if self.enable_deferred_decode_kv_release:

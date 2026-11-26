@@ -1,5 +1,6 @@
 import ctypes
 import dataclasses
+import time
 import struct
 import threading
 from collections import deque
@@ -32,6 +33,7 @@ class TransferKVChunk:
     # Set when the staging worker first counts this chunk toward the per-room
     # outstanding count; stays set across re-enqueue on a watermark defer.
     staging_counted: bool = False
+    enqueue_time: float = dataclasses.field(default_factory=time.perf_counter)
 
 
 def pack_list_of_buffers(buffers: List[bytes]) -> bytes:
